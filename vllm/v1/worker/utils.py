@@ -1,0 +1,1011 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from itertools import product as iprod
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+import torch
+
+from vllm.config import CacheConfig, VllmConfig
+from vllm.logger import init_logger
+from vllm.model_executor.models.interfaces import MultiModalEmbeddings
+from vllm.model_executor.models.utils import extract_layer_index
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+from vllm.utils.mem_utils import MemorySnapshot, format_gib
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionMetadataBuilder,
+    MultipleOf,
+)
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    EncoderOnlyAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm.v1.worker.block_table import get_block_table_width
+
+logger = init_logger(__name__)
+
+
+@runtime_checkable
+class KVCacheSideStorageLayer(Protocol):
+    """Lifecycle contract for storage aligned with an owner KV cache."""
+
+    main_layer_name: str
+
+    def bind_kv_cache_side_storage(self, forward_context: dict[str, Any]) -> None: ...
+
+    def zero_kv_cache_side_storage(
+        self, block_ids: torch.Tensor | list[int]
+    ) -> None: ...
+
+    def reset_kv_cache_side_storage_runtime_state(
+        self,
+    ) -> tuple[int, int]: ...
+
+    def copy_kv_cache_side_storage(
+        self,
+        block_copies: Sequence[KVCacheBlockCopy],
+        num_blocks: int,
+    ) -> None: ...
+
+
+@runtime_checkable
+class KVCacheSideStorageRequestLifecycle(Protocol):
+    """Optional request-lifetime state associated with physical KV blocks."""
+
+    main_layer_name: str
+
+    def release_kv_cache_side_storage(
+        self, block_ids: torch.Tensor | list[int]
+    ) -> None: ...
+
+
+@runtime_checkable
+class KVCacheSideStorageMemoryProfiler(Protocol):
+    """Optional fixed-memory profiling contract for KV side storage.
+
+    ``memory_profile_key`` is compared by object identity. Layers that share
+    one fixed workspace should return the same owner object so the generic
+    worker lifecycle invokes their preparation hook exactly once.
+    """
+
+    def kv_cache_side_storage_memory_profile_key(
+        self,
+        forward_context: dict[str, Any],
+    ) -> object: ...
+
+    def prepare_kv_cache_side_storage_memory_profile(
+        self,
+        forward_context: dict[str, Any],
+        device: torch.device,
+    ) -> None: ...
+
+
+def prepare_kv_cache_side_storage_for_memory_profiling(
+    static_forward_context: dict[str, Any],
+    device: torch.device,
+) -> int:
+    """Allocate and retain fixed side-storage memory before model profiling.
+
+    This must run inside the worker's main ``memory_profiling`` interval.
+    Persistent allocations made here are then included in the non-KV memory
+    baseline before the KV block budget is computed.
+
+    Returns the number of distinct profiling owners that were prepared.
+    """
+    seen_layers: set[int] = set()
+    seen_profile_owners: set[int] = set()
+    num_profile_owners = 0
+    for layer in static_forward_context.values():
+        layer_id = id(layer)
+        if layer_id in seen_layers:
+            continue
+        seen_layers.add(layer_id)
+        if not isinstance(layer, KVCacheSideStorageMemoryProfiler):
+            continue
+        profile_owner = layer.kv_cache_side_storage_memory_profile_key(
+            static_forward_context
+        )
+        profile_owner_id = id(profile_owner)
+        if profile_owner_id in seen_profile_owners:
+            continue
+        seen_profile_owners.add(profile_owner_id)
+        layer.prepare_kv_cache_side_storage_memory_profile(
+            static_forward_context,
+            device,
+        )
+        num_profile_owners += 1
+    return num_profile_owners
+
+
+def reset_kv_cache_side_storage_runtime_state(
+    static_forward_context: dict[str, Any],
+) -> tuple[int, int]:
+    """Reset model-specific side storage after startup dummy executions.
+
+    Hooks must update existing tensors in place because CUDA graphs retain
+    their addresses.
+    """
+    num_storages = 0
+    num_scratch_buffers = 0
+    seen_layers: set[int] = set()
+    for layer in static_forward_context.values():
+        layer_id = id(layer)
+        if layer_id in seen_layers:
+            continue
+        seen_layers.add(layer_id)
+        if not isinstance(layer, KVCacheSideStorageLayer):
+            continue
+        storage_count, scratch_buffer_count = (
+            layer.reset_kv_cache_side_storage_runtime_state()
+        )
+        num_storages += int(storage_count)
+        num_scratch_buffers += int(scratch_buffer_count)
+    return num_storages, num_scratch_buffers
+
+
+@triton.jit
+def _zero_kv_blocks_kernel(
+    seg_addrs_ptr,
+    seg_block_strides_ptr,
+    seg_page_sizes_ptr,
+    block_ids_ptr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Zero KV cache blocks across all segments in a single launch.
+
+    Each segment is a contiguous region of one block's data.  For backends
+    where blocks are outermost (block_dim=0) there is one segment per
+    buffer.  For backends where K/V is outermost (block_dim=1) there are
+    two segments per buffer (one for K, one for V).
+
+    Segments may have different block strides and page sizes (e.g. packed
+    KV views or models with multiple KV cache groups like MLA + DSA
+    indexer). Each segment's block stride determines where a logical block
+    begins, while its page size determines how many elements are cleared.
+
+    seg_addrs_ptr holds absolute byte addresses (int64) for each segment,
+    allowing segments to live in different CUDA allocations.
+
+    Programs are mapped directly onto a 3-D grid as
+    (block_index, seg_index, chunk_index).
+    """
+    block_index = tl.program_id(0)
+    seg_index = tl.program_id(1)
+    chunk_index = tl.program_id(2)
+    block_stride_el = tl.load(seg_block_strides_ptr + seg_index)
+    page_size_el = tl.load(seg_page_sizes_ptr + seg_index)
+    chunk_offset = chunk_index.to(tl.int64) * BLOCK_SIZE
+    if chunk_offset >= page_size_el:
+        return
+    block_id = tl.load(block_ids_ptr + block_index)
+    seg_addr = tl.load(seg_addrs_ptr + seg_index)
+    ptr = tl.cast(seg_addr, tl.pointer_type(tl.int32))
+    block_offset = block_id.to(tl.int64) * block_stride_el.to(tl.int64)
+    cols = chunk_offset + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    tl.store(
+        ptr + block_offset + cols,
+        tl.zeros([BLOCK_SIZE], dtype=tl.int32),
+        mask=cols < page_size_el,
+    )
+
+
+class KVBlockZeroer:
+    """Manages efficient zeroing of KV cache blocks via a Triton kernel.
+
+    Construct once after KV caches are allocated to precompute segment
+    addresses, then call :meth:`zero_block_ids` each step to zero
+    newly-allocated blocks.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        attn_groups_iter: Iterable["AttentionGroup"],
+        kernel_block_sizes: list[int],
+        cache_dtype: str,
+        static_forward_context: dict[str, Any],
+        runner_only_attn_layers: set[str] | None = None,
+        zero_base_kv_cache: bool = True,
+    ) -> None:
+        """Precompute the absolute-address table for the Triton zeroing kernel.
+
+        Each entry is the absolute byte address of a segment start on the
+        GPU, so segments in different CUDA allocations work correctly.
+
+        Block IDs from the scheduler reference logical blocks whose size
+        may differ from the kernel block size (virtual block splitting).
+        Each virtual block carries an independent physical address while
+        the segment stride remains the distance between logical blocks.
+
+        Only AttentionSpec layers are processed; Mamba layers are skipped.
+        ``zero_base_kv_cache=False`` keeps only side-storage lifecycle hooks,
+        avoiding full KV-page writes when the sidecar alone requires reset.
+        """
+        self.device = device
+        self._meta: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]
+            | tuple[torch.Tensor, torch.Tensor, int, int, int]
+            | None
+        ) = None
+        self._side_storage_zero_hooks: dict[int, list[Any]] = {}
+
+        if runner_only_attn_layers is None:
+            runner_only_attn_layers = set()
+        # Packed layouts and cross-layer sharing can expose the same address
+        # through multiple logical layers.  Keep the widest page span for an
+        # overlaid address, but reject conflicting logical block strides since
+        # one segment cannot represent two different block-index geometries.
+        seen_ptrs: dict[int, int] = {}
+        seg_addrs: list[int] = []
+        seg_block_strides: list[int] = []
+        seg_page_sizes: list[int] = []
+
+        attn_groups = list(attn_groups_iter)
+        layer_name_to_group_id: dict[str, int] = {}
+        for group in attn_groups:
+            for layer_name in group.layer_names:
+                previous_group_id = layer_name_to_group_id.setdefault(
+                    layer_name, group.kv_cache_group_id
+                )
+                if previous_group_id != group.kv_cache_group_id:
+                    raise ValueError(
+                        "KV cache layer belongs to multiple groups: "
+                        f"layer={layer_name!r}, groups="
+                        f"{previous_group_id},{group.kv_cache_group_id}"
+                    )
+
+        seen_side_storage_layers: set[int] = set()
+        for layer_name, layer in static_forward_context.items():
+            if not isinstance(layer, KVCacheSideStorageLayer):
+                continue
+            layer_id = id(layer)
+            if layer_id in seen_side_storage_layers:
+                continue
+            seen_side_storage_layers.add(layer_id)
+            owner_name = layer.main_layer_name
+            group_id = layer_name_to_group_id.get(owner_name)
+            if group_id is None:
+                raise ValueError(
+                    "KV side-storage layer has no owner KV cache group: "
+                    f"layer={layer_name!r}, owner={owner_name!r}"
+                )
+            self._side_storage_zero_hooks.setdefault(group_id, []).append(
+                layer.zero_kv_cache_side_storage
+            )
+        for group in attn_groups:
+            if (
+                group.kv_cache_spec.requires_zeroing
+                and group.kv_cache_group_id not in self._side_storage_zero_hooks
+            ):
+                raise ValueError(
+                    "KV cache group declares side-storage zeroing but no "
+                    "KVCacheSideStorageLayer owns the group: "
+                    f"group={group.kv_cache_group_id}, "
+                    f"layers={group.layer_names!r}"
+                )
+
+        if zero_base_kv_cache:
+            for group in attn_groups:
+                spec = group.kv_cache_spec
+                if not isinstance(spec, AttentionSpec):
+                    continue
+                if group.kv_cache_group_id >= len(kernel_block_sizes):
+                    continue
+                kernel_bs = kernel_block_sizes[group.kv_cache_group_id]
+                if kernel_bs <= 0 or spec.block_size % kernel_bs != 0:
+                    raise ValueError(
+                        "KV cache block size must be divisible by the kernel "
+                        f"block size: spec={spec.block_size}, kernel={kernel_bs}"
+                    )
+                ratio = spec.block_size // kernel_bs
+                # Older backends expose the physical block dimension.  The
+                # standardized block-first views used by newer backends do not
+                # need a backend object in tests, so treat ``None`` as dim 0.
+                backend = getattr(group, "backend", None)
+                if backend is None:
+                    block_dim = 0
+                else:
+                    block_dim = backend.get_kv_cache_block_dim(
+                        kernel_bs,
+                        spec.num_kv_heads,
+                        spec.head_size,
+                        cache_dtype_str=cache_dtype,
+                    )
+
+                for layer_name in group.layer_names:
+                    if layer_name in runner_only_attn_layers:
+                        continue
+                    kv = static_forward_context[layer_name].kv_cache
+                    if not isinstance(kv, torch.Tensor):
+                        continue
+                    el = kv.element_size()
+                    if block_dim < 0 or block_dim >= kv.ndim:
+                        raise ValueError(
+                            f"Invalid KV block dimension {block_dim} for "
+                            f"tensor shape={tuple(kv.shape)}"
+                        )
+                    block_stride_bytes = kv.stride(block_dim) * el
+                    if block_stride_bytes <= 0 or block_stride_bytes % 4 != 0:
+                        raise ValueError(
+                            "KV block stride must be a positive multiple of "
+                            f"4 bytes, got {block_stride_bytes}"
+                        )
+                    if kv.shape[block_dim] % ratio != 0:
+                        raise ValueError(
+                            "KV cache physical block count must be divisible by "
+                            f"virtual split ratio: shape={tuple(kv.shape)}, "
+                            f"block_dim={block_dim}, ratio={ratio}"
+                        )
+
+                    # Find the largest contiguous run inside one physical
+                    # block and split every non-dense dimension into its own
+                    # segment.  Merely treating dimensions whose stride is
+                    # larger than the block stride as "outer" is insufficient
+                    # for strided/padded views: it can make the kernel write
+                    # across a gap into a neighbouring layer or page.
+                    #
+                    # Sort by physical stride rather than logical dimension
+                    # order so this works for both blocks-first and K/V-first
+                    # layouts.  Once a gap is encountered, all larger-stride
+                    # dimensions are independent planes; only dimensions of
+                    # size one can be ignored safely.
+                    dims_by_stride = sorted(
+                        (
+                            d
+                            for d in range(kv.ndim)
+                            if d != block_dim and kv.shape[d] > 1
+                        ),
+                        key=lambda d: (kv.stride(d), d),
+                    )
+                    kernel_page_bytes = el
+                    split_dims: list[int] = []
+                    dense = True
+                    for dim in dims_by_stride:
+                        dim_stride_bytes = kv.stride(dim) * el
+                        if dense and dim_stride_bytes == kernel_page_bytes:
+                            kernel_page_bytes *= kv.shape[dim]
+                        else:
+                            dense = False
+                            split_dims.append(dim)
+                    if kernel_page_bytes <= 0 or kernel_page_bytes % 4 != 0:
+                        raise ValueError(
+                            "KV page span must be a positive multiple of 4 "
+                            f"bytes, got {kernel_page_bytes}"
+                        )
+                    if kernel_page_bytes > block_stride_bytes:
+                        raise ValueError(
+                            "KV page span exceeds physical block stride; "
+                            f"page={kernel_page_bytes}, stride={block_stride_bytes}, "
+                            f"shape={tuple(kv.shape)}, strides={tuple(kv.stride())}"
+                        )
+                    logical_block_stride_bytes = block_stride_bytes * ratio
+                    split_ranges = (range(kv.shape[d]) for d in split_dims)
+                    for split_indices in iprod(*split_ranges):
+                        off_bytes = sum(
+                            i * kv.stride[d] * el
+                            for i, d in zip(split_indices, split_dims)
+                        )
+                        for virtual_index in range(ratio):
+                            addr = (
+                                kv.data_ptr()
+                                + off_bytes
+                                + virtual_index * block_stride_bytes
+                            )
+                            if addr % 4 != 0:
+                                raise ValueError(
+                                    f"KV segment address is not 4-byte aligned: {addr}"
+                                )
+                            page_size_el = kernel_page_bytes // 4
+                            block_stride_el = logical_block_stride_bytes // 4
+                            existing = seen_ptrs.get(addr)
+                            if existing is not None:
+                                if seg_block_strides[existing] != block_stride_el:
+                                    raise ValueError(
+                                        "Overlaid KV segments have conflicting "
+                                        "logical block strides: "
+                                        f"{seg_block_strides[existing]} vs "
+                                        f"{block_stride_el}"
+                                    )
+                                seg_page_sizes[existing] = max(
+                                    seg_page_sizes[existing], page_size_el
+                                )
+                                continue
+                            seen_ptrs[addr] = len(seg_addrs)
+                            seg_addrs.append(addr)
+                            seg_block_strides.append(block_stride_el)
+                            seg_page_sizes.append(page_size_el)
+
+        if not seg_addrs:
+            self._meta = None
+            return
+
+        max_page_size_el = max(seg_page_sizes)
+        # A fixed power-of-two tile keeps the launch bounded even when one
+        # layer has a very large page and another has a tiny one.  Individual
+        # pages may not be exact multiples of this tile, so the kernel masks
+        # the final partial chunk.
+        blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
+        self._meta = (
+            torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
+            torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
+            torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
+            (max_page_size_el + blk_size - 1) // blk_size,
+            blk_size,
+            len(seg_addrs),
+        )
+
+    def zero_block_ids(
+        self,
+        block_ids: list[int],
+        block_ids_by_group: list[list[int]] | None = None,
+    ) -> None:
+        """Zero base KV blocks and side storage owned by each KV group."""
+        if block_ids and self._meta is not None:
+            # Accept the pre-geometry five-field metadata shape used by older
+            # callers/tests.  In that format each page was assumed to be
+            # contiguous and therefore also served as the block stride.
+            if len(self._meta) == 5:
+                (
+                    seg_addrs,
+                    seg_page_sizes,
+                    max_chunks,
+                    blk_size,
+                    n_segs,
+                ) = self._meta
+                seg_block_strides = seg_page_sizes
+            else:
+                (
+                    seg_addrs,
+                    seg_block_strides,
+                    seg_page_sizes,
+                    max_chunks,
+                    blk_size,
+                    n_segs,
+                ) = self._meta
+            n_blocks = len(block_ids)
+            idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+            grid = (n_blocks, n_segs, max_chunks)
+            _zero_kv_blocks_kernel[grid](
+                seg_addrs,
+                seg_block_strides,
+                seg_page_sizes,
+                idx,
+                BLOCK_SIZE=blk_size,
+            )
+
+        side_storage_zero_hooks = getattr(
+            self,
+            "_side_storage_zero_hooks",
+            {},
+        )
+        if not side_storage_zero_hooks:
+            return
+        if block_ids_by_group is None:
+            if block_ids:
+                raise RuntimeError(
+                    "KV side-storage reset requires block IDs grouped by KV "
+                    "cache group."
+                )
+            return
+        required_group_count = max(side_storage_zero_hooks) + 1
+        if len(block_ids_by_group) < required_group_count:
+            raise RuntimeError(
+                "KV side-storage reset is missing owner group IDs: "
+                f"required_groups={required_group_count}, "
+                f"actual_groups={len(block_ids_by_group)}"
+            )
+
+        flat_group_ids = [
+            block_id for group_ids in block_ids_by_group for block_id in group_ids
+        ]
+        if not flat_group_ids:
+            return
+        group_ids_gpu = async_tensor_h2d(
+            flat_group_ids,
+            device=self.device,
+            dtype=torch.int64,
+        )
+        offset = 0
+        for group_id, group_ids in enumerate(block_ids_by_group):
+            next_offset = offset + len(group_ids)
+            hooks = side_storage_zero_hooks.get(group_id, ())
+            if hooks and next_offset > offset:
+                ids = group_ids_gpu[offset:next_offset]
+                for hook in hooks:
+                    hook(ids)
+            offset = next_offset
+
+    def warmup(self, num_kv_blocks: int) -> None:
+        """JIT-compile the zeroing kernel before the first real request."""
+        if num_kv_blocks > 0:
+            side_storage_zero_hooks = getattr(
+                self,
+                "_side_storage_zero_hooks",
+                {},
+            )
+            num_groups = max(side_storage_zero_hooks, default=-1) + 1
+            block_ids_by_group = [
+                [0] if group_id in side_storage_zero_hooks else []
+                for group_id in range(num_groups)
+            ]
+            self.zero_block_ids([0], block_ids_by_group)
+
+
+@dataclass
+class AttentionGroup:
+    backend: type[AttentionBackend]
+    layer_names: list[str]
+    kv_cache_spec: KVCacheSpec
+    kv_cache_group_id: int
+    # When ubatching is enabled we will have a metadata builder for each ubatch
+    # so that if they use internal persistent buffers for cudagraphs, and they
+    # won't have to worry about conflicting with the other ubatches.
+    metadata_builders: list[AttentionMetadataBuilder] = field(
+        default_factory=lambda: []
+    )
+
+    def create_metadata_builders(
+        self,
+        vllm_config,
+        device,
+        kernel_block_size: int | None = None,
+        num_metadata_builders: int = 1,
+    ):
+        kv_cache_spec_builder = (
+            self.kv_cache_spec.copy_with_new_block_size(kernel_block_size)
+            if kernel_block_size is not None
+            else self.kv_cache_spec
+        )
+        builder_cls = self.backend.get_builder_cls()
+        builder_kwargs = {}
+        if builder_cls.requires_block_table_width:
+            max_num_blocks = self.kv_cache_spec.max_num_blocks_per_req(
+                vllm_config, vllm_config.model_config.max_model_len
+            )
+            builder_kwargs["block_table_width"] = get_block_table_width(
+                max_num_blocks, self.kv_cache_spec.block_size, kernel_block_size
+            )
+        self.metadata_builders = [
+            builder_cls(
+                kv_cache_spec_builder,
+                self.layer_names,
+                vllm_config,
+                device,
+                **builder_kwargs,
+            )
+            for _ in range(num_metadata_builders)
+        ]
+        for ubatch_id, builder in enumerate(self.metadata_builders):
+            builder.ubatch_id = ubatch_id
+
+    def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
+        assert len(self.metadata_builders) > ubatch_id
+        return self.metadata_builders[ubatch_id]
+
+
+def select_common_block_size(
+    kv_manager_block_size: int,
+    backends: list[type[AttentionBackend]],
+) -> int:
+    """
+    Select a block size that is supported by all backends and is a factor of
+    kv_manager_block_size.
+
+    If kv_manager_block_size is supported by all backends, return it directly.
+    Otherwise, return the max supported size.
+
+    Args:
+        kv_manager_block_size: Block size of KV cache.
+        backends: List of attention backend classes.
+
+    Returns:
+        The selected block size.
+
+    Raises:
+        ValueError: If no valid block size found.
+    """
+
+    def block_size_is_supported(
+        backends: list[type[AttentionBackend]], block_size: int
+    ) -> bool:
+        """Check if the block size is supported by all backends."""
+        for backend in backends:
+            is_supported = False
+            for supported_size in backend.get_supported_kernel_block_sizes():
+                if isinstance(supported_size, int):
+                    if block_size == supported_size:
+                        is_supported = True
+                elif isinstance(supported_size, MultipleOf):
+                    if block_size % supported_size.base == 0:
+                        is_supported = True
+                else:
+                    raise ValueError(f"Unknown supported size: {supported_size}")
+            if not is_supported:
+                return False
+        return True
+
+    # Case 1: if the block_size of kv cache manager is supported by all backends,
+    # return it directly.
+    if block_size_is_supported(backends, kv_manager_block_size):
+        return kv_manager_block_size
+
+    # Case 2: otherwise, the block_size must be an `int`-format supported size of
+    # at least one backend. Iterate over all `int`-format supported sizes in
+    # descending order and return the first one that is supported by all backends.
+    # Simple proof:
+    # If the supported size b is in MultipleOf(x_i) format for all attention
+    # backends i, and b a factor of kv_manager_block_size, then
+    # kv_manager_block_size also satisfies MultipleOf(x_i) for all i. We will
+    # return kv_manager_block_size in case 1.
+    all_int_supported_sizes = set(
+        supported_size
+        for backend in backends
+        for supported_size in backend.get_supported_kernel_block_sizes()
+        if isinstance(supported_size, int)
+    )
+
+    for supported_size in sorted(all_int_supported_sizes, reverse=True):
+        if kv_manager_block_size % supported_size != 0:
+            continue
+        if block_size_is_supported(backends, supported_size):
+            return supported_size
+    raise ValueError(f"No common block size for {kv_manager_block_size}. ")
+
+
+def prepare_kernel_block_sizes(
+    kv_cache_config: KVCacheConfig, attn_groups: list[list[AttentionGroup]]
+) -> list[int]:
+    """
+    Generate kernel_block_sizes that matches each block_size.
+
+    For attention backends that support virtual block splitting,
+    use the supported block sizes from the backend.
+    For other backends (like Mamba), use the same block size (no splitting).
+
+    Args:
+        kv_cache_config: The KV cache configuration.
+        attn_groups: Attention groups indexed by KV cache group id.
+
+    Returns:
+        List of kernel block sizes for each cache group.
+    """
+    kernel_block_sizes = []
+    for kv_cache_gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+        kv_cache_spec = kv_cache_group.kv_cache_spec
+        if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+            # All layers in the UniformTypeKVCacheSpecs have the same type,
+            # pick an arbitrary one to dispatch.
+            kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
+        if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
+            continue
+        if isinstance(kv_cache_spec, AttentionSpec):
+            # This is an attention backend that supports virtual block splitting.
+            kv_manager_block_size = kv_cache_group.kv_cache_spec.block_size
+            group_backends = [g.backend for g in attn_groups[kv_cache_gid]]
+            selected_kernel_size = select_common_block_size(
+                kv_manager_block_size, group_backends
+            )
+            kernel_block_sizes.append(selected_kernel_size)
+        elif isinstance(kv_cache_spec, MambaSpec):
+            # This is likely Mamba or other non-attention cache, no splitting.
+            kernel_block_sizes.append(kv_cache_spec.block_size)
+        else:
+            raise NotImplementedError(
+                f"unknown kv cache spec {kv_cache_group.kv_cache_spec}"
+            )
+    return kernel_block_sizes
+
+
+def sanity_check_mm_encoder_outputs(
+    mm_embeddings: MultiModalEmbeddings,
+    expected_num_items: int,
+) -> None:
+    """
+    Perform sanity checks for the result of
+    [`vllm.model_executor.models.SupportsMultiModal.embed_multimodal`][].
+    """
+    assert isinstance(mm_embeddings, (list, tuple, torch.Tensor)), (
+        "Expected multimodal embeddings to be a list/tuple of 2D tensors, "
+        f"or a single 3D tensor, but got {type(mm_embeddings)} "
+        "instead. This is most likely due to incorrect implementation "
+        "of the model's `embed_multimodal` method."
+    )
+
+    assert len(mm_embeddings) == expected_num_items, (
+        "Expected number of multimodal embeddings to match number of "
+        f"input items: {expected_num_items}, but got {len(mm_embeddings)=} "
+        "instead. This is most likely due to incorrect implementation "
+        "of the model's `embed_multimodal` method."
+    )
+
+    assert all(e.ndim == 2 for e in mm_embeddings), (
+        "Expected multimodal embeddings to be a sequence of 2D tensors, "
+        f"but got tensors with shapes {[e.shape for e in mm_embeddings]} "
+        "instead. This is most likely due to incorrect implementation "
+        "of the model's `embed_multimodal` method."
+    )
+
+
+def request_memory(init_snapshot: MemorySnapshot, cache_config: CacheConfig) -> int:
+    """
+    Calculate the amount of memory required by vLLM, then validate
+    that the current amount of free memory is sufficient for that.
+    """
+    requested_memory = math.ceil(
+        init_snapshot.total_memory * cache_config.gpu_memory_utilization
+    )
+
+    if init_snapshot.free_memory < requested_memory:
+        raise ValueError(
+            f"Free memory on device {init_snapshot.device_} "
+            f"({format_gib(init_snapshot.free_memory)}/"
+            f"{format_gib(init_snapshot.total_memory)} GiB) on startup "
+            f"is less than desired GPU memory utilization "
+            f"({cache_config.gpu_memory_utilization}, "
+            f"{format_gib(requested_memory)} GiB). Decrease GPU memory "
+            f"utilization or reduce GPU memory used by other processes."
+        )
+
+    return requested_memory
+
+
+def add_kv_sharing_layers_to_kv_cache_groups(
+    shared_kv_cache_layers: dict[str, str],
+    kv_cache_groups: list[KVCacheGroupSpec],
+    runner_only_attn_layers: set[str] | None = None,
+) -> None:
+    """
+    Sets up KV cache sharing by reusing the allocated KV caches in `kv_caches`
+    for layers that do not allocate its own KV cache, based on the mapping in
+    `shared_kv_cache_layers`. Adds these layers to the corresponding KV cache
+    group, which is needed to ensure that attention metadata is assigned later.
+
+    Args:
+        shared_kv_cache_layers: Layer pairings for cross-layer KV sharing.
+            If an Attention layer `layer_name` is in the keys of this dict, it
+            means this layer will perform attention using the keys and values
+            from the KV cache of `shared_kv_cache_layers[layer_name]`.
+        kv_cache_groups: The KV cache groups of the model.
+    """
+    if not shared_kv_cache_layers:
+        return
+
+    layer_to_kv_cache_group: dict[str, KVCacheGroupSpec] = {}
+    for kv_cache_group in kv_cache_groups:
+        for layer_name in kv_cache_group.layer_names:
+            layer_to_kv_cache_group[layer_name] = kv_cache_group
+
+    for layer_name, target_layer_name in shared_kv_cache_layers.items():
+        tgt_kv_cache_group = layer_to_kv_cache_group[target_layer_name]
+        tgt_kv_cache_group.layer_names.append(layer_name)
+
+        if runner_only_attn_layers is not None:
+            runner_only_attn_layers.add(layer_name)
+
+
+def bind_kv_cache(
+    kv_caches: dict[str, torch.Tensor],
+    forward_context: dict[str, Any],
+    runner_kv_caches: list[torch.Tensor],
+    num_attn_module: int = 1,
+) -> None:
+    """
+    Bind the allocated KV cache to both ModelRunner and forward context so
+    that the KV cache can be used in the forward pass.
+
+    This function:
+      1) Fills the ModelRunner's kv cache list (`runner_kv_caches`) with
+         kv_caches.
+      2) Associates each attention layer in the `forward_context` with its
+         corresponding KV cache in kv_caches.
+
+    Args:
+        kv_caches: The allocated kv_caches with layer names as keys.
+        forward_context: The global forward context containing all Attention
+            layers with layer names as keys.
+        runner_kv_caches: The kv_cache declared by ModelRunner.
+    """
+    # Bind kv_caches to ModelRunner
+    assert len(runner_kv_caches) == 0
+
+    # Convert kv_caches dict to a list of tensors in the order of layer_index.
+    index2name = defaultdict(list)
+    for layer_name in kv_caches:
+        index2name[extract_layer_index(layer_name, num_attn_module)].append(layer_name)
+
+    for layer_index in sorted(index2name.keys()):
+        layer_names = index2name[layer_index]
+        if len(layer_names) > 1:
+            # One typical case is encoder-decoder model, e.g., bart.
+            # The cross attention and self attention in the same decoder layer
+            # has different layer_name but the same layer_index.
+
+            # TODO - analyze where runner_kv_caches is used and the right
+            # way to ensure it properly reflects multiple attention layers
+            # in the same decoder block.
+            if (
+                current_platform.is_cuda_alike()
+                or current_platform.is_xpu()
+                or current_platform.is_cpu()
+            ):
+                # We know that the GPU / CPU runner is not impacted by this
+                # case. Some test code depends on runner_kv_caches, but
+                # not in a way that's impacted by ignoring this.
+                pass
+            else:
+                raise NotImplementedError
+        for layer_name in layer_names:
+            runner_kv_caches.append(kv_caches[layer_name])
+
+    # Bind kv_caches to forward context. Each layer's bind_kv_cache unpacks
+    # its raw allocation into the per-layer view(s) it needs (e.g. Mamba
+    # splits conv/ssm), so the kv_caches dict can hold a single tensor per
+    # layer for the KV connector to register.
+    for layer_name, kv_cache in kv_caches.items():
+        forward_context[layer_name].bind_kv_cache(kv_cache)
+
+    # Some model-specific state is physically aligned with an owner KV cache
+    # but intentionally omitted from the generic KV specs. Bind it only after
+    # every regular KV cache is available.
+    seen_layers: set[int] = set()
+    for layer in forward_context.values():
+        layer_id = id(layer)
+        if layer_id in seen_layers:
+            continue
+        seen_layers.add(layer_id)
+        if isinstance(layer, KVCacheSideStorageLayer):
+            layer.bind_kv_cache_side_storage(forward_context)
+
+
+def copy_kv_cache_blocks_inplace(
+    kv_caches: Iterable[torch.Tensor | list[torch.Tensor]],
+    num_blocks: int,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+) -> None:
+    if not kv_cache_block_copies:
+        return
+
+    storage_tensors: list[torch.Tensor] = []
+    seen_storage: set[int] = set()
+    for entry in kv_caches:
+        # Mamba layers hold a list of state tensors; attention layers a single
+        # tensor. Both alias the shared block-major backing storage.
+        tensors = entry if isinstance(entry, (list, tuple)) else (entry,)
+        for tensor in tensors:
+            ptr = tensor.untyped_storage().data_ptr()
+            if ptr in seen_storage:
+                continue
+            seen_storage.add(ptr)
+            storage_tensors.append(tensor)
+
+    if not storage_tensors:
+        return
+    device = storage_tensors[0].device
+    # Keep the conversion explicit: ``KVCacheBlockCopy`` is currently a
+    # NamedTuple, but connector/compatibility paths may provide a structurally
+    # equivalent object whose NumPy representation is object-dtype.
+    indices_np = np.array(
+        [
+            (int(block_copy.src_block_id), int(block_copy.dst_block_id))
+            for block_copy in kv_cache_block_copies
+        ],
+        dtype=np.int64,
+    )
+    indices = async_tensor_h2d(indices_np, device=device)
+    src_indices, dst_indices = indices.unbind(dim=1)
+
+    for tensor in storage_tensors:
+        assert tensor.device == device
+        blocks = torch.empty(0, dtype=torch.uint8, device=device)
+        blocks.set_(tensor.untyped_storage())
+        # Block-major backing storage: block i owns the contiguous byte range
+        # [i * page_size, (i + 1) * page_size).
+        assert blocks.numel() % num_blocks == 0
+        blocks = blocks.view(num_blocks, -1)
+        blocks[dst_indices] = blocks[src_indices]
+
+
+def release_kv_cache_side_storage_blocks(
+    static_forward_context: dict[str, Any],
+    kv_cache_groups: Sequence[KVCacheGroupSpec],
+    block_ids_by_group: Sequence[Sequence[int]],
+) -> None:
+    """Release request state without invalidating reusable prefix-cache payloads."""
+    layer_name_to_group_id = {
+        layer_name: group_id
+        for group_id, group in enumerate(kv_cache_groups)
+        for layer_name in group.layer_names
+    }
+    seen_layers: set[int] = set()
+    for layer_name, layer in static_forward_context.items():
+        if not isinstance(layer, KVCacheSideStorageRequestLifecycle):
+            continue
+        if id(layer) in seen_layers:
+            continue
+        seen_layers.add(id(layer))
+        group_id = layer_name_to_group_id.get(layer.main_layer_name)
+        if group_id is None or group_id >= len(block_ids_by_group):
+            raise ValueError(
+                "KV side-storage request release is missing its owner group: "
+                f"layer={layer_name!r}, owner={layer.main_layer_name!r}."
+            )
+        if block_ids_by_group[group_id]:
+            layer.release_kv_cache_side_storage(list(block_ids_by_group[group_id]))
+
+
+def copy_kv_cache_side_storage_blocks(
+    static_forward_context: dict[str, Any],
+    kv_cache_groups: Sequence[KVCacheGroupSpec],
+    kv_cache_block_copies_by_group: Sequence[Sequence[KVCacheBlockCopy]],
+    num_blocks: int,
+) -> None:
+    """Apply owner KV copy-on-write mappings to aligned side storage."""
+    layer_name_to_group_id = {
+        layer_name: group_id
+        for group_id, group in enumerate(kv_cache_groups)
+        for layer_name in group.layer_names
+    }
+    seen_layers: set[int] = set()
+    for layer_name, layer in static_forward_context.items():
+        layer_id = id(layer)
+        if layer_id in seen_layers:
+            continue
+        seen_layers.add(layer_id)
+        if isinstance(layer, KVCacheSideStorageLayer):
+            group_id = layer_name_to_group_id.get(layer.main_layer_name)
+            if group_id is None:
+                raise ValueError(
+                    "KV side-storage layer has no owner KV cache group: "
+                    f"layer={layer_name!r}, owner={layer.main_layer_name!r}"
+                )
+            if group_id >= len(kv_cache_block_copies_by_group):
+                raise ValueError(
+                    "KV side-storage copy mappings are missing the owner "
+                    f"group {group_id}."
+                )
+            layer.copy_kv_cache_side_storage(
+                kv_cache_block_copies_by_group[group_id],
+                num_blocks,
+            )
+
+
+def is_residual_scattered_for_sp(
+    vllm_config: VllmConfig, num_input_tokens: int
+) -> bool:
+    """Check if the residual tensor is scattered for sequence parallelism.
+
+    The residual tensor is scattered across tensor parallel ranks when sequence
+    parallelism and tensor parallelism is enabled. SP is only supported in
+    full-graph compilation mode.
+    """
+    if not vllm_config.compilation_config.pass_config.enable_sp:
+        return False
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+
+    if tp == 1:
+        return False
+
+    assert (
+        vllm_config.compilation_config.use_inductor_graph_partition
+        or not vllm_config.compilation_config.splitting_ops
+    ), "Sequence parallelism requires full-graph compilation"
+
+    # When sequence parallelism is enabled, we always pad num_input_tokens
+    # to be a multiple of tensor_parallel_size (tp) earlier.
+    assert num_input_tokens % tp == 0
+
+    return True
