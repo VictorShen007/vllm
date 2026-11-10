@@ -1771,10 +1771,10 @@ class Step5SparseSummaryCache:
                 "Step5 sparse mean_cache shape mismatch: expected "
                 f"{self.sum_shape}, got {tuple(self.mean_cache.shape)}."
             )
-        if self.mean_cache.dtype != torch.uint8:
+        if self.mean_cache.dtype not in (torch.uint8, torch.bfloat16):
             raise ValueError(
-                "Step5 sparse mean_cache must be uint8 FP8 storage, got "
-                f"{self.mean_cache.dtype}."
+                "Step5 sparse mean_cache must be uint8 FP8 storage or "
+                f"bfloat16, got {self.mean_cache.dtype}."
             )
 
     @property
@@ -2232,7 +2232,7 @@ class Step5SparseSummaryCacheBackend(AttentionBackend):
             )
 
     forward_includes_kv_cache_update: bool = False
-    supported_dtypes = [torch.uint8]
+    supported_dtypes = [torch.uint8, torch.bfloat16]
     supported_kv_cache_dtypes = []
 
     @staticmethod
