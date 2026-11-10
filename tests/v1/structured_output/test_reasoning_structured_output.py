@@ -6,8 +6,11 @@
 from unittest.mock import Mock
 
 import pytest
+import torch
 
+from tests.tool_parsers.step5_test_utils import Step5TestTokenizer
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+from vllm.reasoning.step5_reasoning_parser import Step5ReasoningParser
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
@@ -350,3 +353,109 @@ class TestReasoningStructuredOutput:
         assert manager_with_reasoner.trim_reasoning_for_advance(
             mock_request_with_structured_output, new_token_ids
         ) == [271, 5005]
+
+    @pytest.fixture
+    def step5_manager(self, mock_vllm_config):
+        mock_vllm_config.model_config.is_diffusion = False
+        mock_vllm_config.num_speculative_tokens = 1
+        manager = StructuredOutputManager(mock_vllm_config)
+        manager.reasoner_cls = Step5ReasoningParser
+        manager.tokenizer = Step5TestTokenizer()
+        manager.backend = Mock()
+        manager.backend.allocate_token_bitmask.side_effect = lambda rows: torch.empty(
+            (rows, 1), dtype=torch.int32
+        )
+        return manager
+
+    @pytest.fixture
+    def step5_request(self, step5_manager, mock_request_with_structured_output):
+        request = mock_request_with_structured_output
+        request.prompt_token_ids = step5_manager.tokenizer.encode("<think>")
+        request.all_token_ids = list(request.prompt_token_ids)
+        structured = request.structured_output_request
+        structured.reasoning_end_token_index = None
+        structured.grammar.fill_bitmask.side_effect = lambda bitmask, index: bitmask[
+            index
+        ].fill_(0)
+        return request
+
+    @pytest.mark.cpu_test
+    @pytest.mark.skip_global_cleanup
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["reason", "</think>", '{"ok":true}'],
+            ["reason", "</think>", '\n{"ok":true}'],
+            ['reason</think>{"ok":true}'],
+        ],
+        ids=["marker-then-json", "marker-then-newline-json", "single-chunk"],
+    )
+    def test_step5_masks_at_end_marker_without_consuming_json(
+        self, step5_manager, step5_request, chunks
+    ):
+        """The marker enables the grammar before any JSON token is consumed."""
+        manager, request = step5_manager, step5_request
+        assert manager.should_fill_bitmask(request) is False
+        grammar_tokens = []
+        ended = False
+        for chunk in chunks:
+            tokens = manager.tokenizer.encode(chunk)
+            request.all_token_ids += tokens
+            ended |= "</think>" in chunk
+            assert manager.should_advance(request, tokens) is ended
+            assert manager.should_fill_bitmask(request) is ended
+            if ended:
+                grammar_tokens += manager.trim_reasoning_for_advance(request, tokens)
+                mask = manager.grammar_bitmask(
+                    {request.request_id: request}, [request.request_id], {}
+                )
+                assert mask.tolist() == [[0]]
+
+        content = "".join(chunks).partition("</think>")[2]
+        assert grammar_tokens == manager.tokenizer.encode(content)
+
+    @pytest.mark.cpu_test
+    @pytest.mark.skip_global_cleanup
+    @pytest.mark.parametrize("suffix", ["", "\n"], ids=["marker", "marker-newline"])
+    def test_step5_closed_prompt_masks_first_generated_token(
+        self, step5_manager, step5_request, suffix
+    ):
+        """Both pre-closed prompt variants constrain the first generated token."""
+        manager, request = step5_manager, step5_request
+        request.prompt_token_ids = manager.tokenizer.encode("<think></think>" + suffix)
+        request.all_token_ids = list(request.prompt_token_ids)
+        assert manager.should_fill_bitmask(request) is True
+        mask = manager.grammar_bitmask(
+            {request.request_id: request}, [request.request_id], {}
+        )
+        assert mask.tolist() == [[0]]
+        tokens = manager.tokenizer.encode('{"ok":true}')
+        request.all_token_ids += tokens
+        assert manager.should_advance(request, tokens) is True
+        assert manager.trim_reasoning_for_advance(request, tokens) == tokens
+
+    @pytest.mark.cpu_test
+    @pytest.mark.skip_global_cleanup
+    def test_step5_rejected_speculative_end_does_not_end_real_reasoning(
+        self, step5_manager, step5_request
+    ):
+        """A discarded draft marker must not alter the request's reasoner."""
+        manager, request = step5_manager, step5_request
+        assert manager.should_fill_bitmask(request) is False
+        draft = manager.tokenizer.encode("</think>")
+        draft_mask = manager.grammar_bitmask(
+            {request.request_id: request},
+            [request.request_id],
+            {request.request_id: draft},
+        )
+        # The draft is rejected; only another reasoning token is committed.
+        accepted = manager.tokenizer.encode("x")
+        request.all_token_ids += accepted
+        assert manager.should_advance(request, accepted) is False
+        assert manager.should_fill_bitmask(request) is False
+        assert draft_mask.tolist() == [[-1], [0]]
+        mask = manager.grammar_bitmask(
+            {request.request_id: request}, [request.request_id], {}
+        )
+        assert mask.tolist() == [[-1]]
+        request.structured_output_request.grammar.accept_tokens.assert_not_called()

@@ -340,6 +340,7 @@ class Parser:
         request: ChatCompletionRequest | ResponsesRequest,
         enable_auto_tools: bool = False,
         model_output_token_ids: Sequence[int] = (),
+        prompt_token_ids: list[int] | None = None,
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
         """Parse a complete model output, extracting reasoning and tool calls.
 
@@ -348,6 +349,8 @@ class Parser:
             request: The request object used to generate the output.
             enable_auto_tools: Whether to enable automatic tool call parsing.
             model_output_token_ids: The generated raw output token IDs.
+            prompt_token_ids: Optional prompt token IDs for parsers that use
+                prompt context to classify a complete response.
 
         Returns:
             A tuple of (reasoning, content, tool_calls).
@@ -366,6 +369,24 @@ class Parser:
         """Parse a single streaming delta, orchestrating reasoning then
         tool call extraction via internal stream state.
         """
+
+    def get_streaming_deltas(self, delta: DeltaMessage) -> list[DeltaMessage]:
+        """Return the last parsed deltas in generation order.
+
+        Called after parse_delta(). The default returns its compound delta;
+        parsers that preserve interleaved output may return several deltas.
+        """
+        return [delta]
+
+    def can_reuse_streamed_output(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> bool:
+        """Whether finalized deltas contain the complete response output.
+
+        Opt in only when parse_delta(finished=True) flushes pending output,
+        including truncated generations. Other parsers use full parsing.
+        """
+        return False
 
 
 class DelegatingParser(Parser):
@@ -788,6 +809,7 @@ class DelegatingParser(Parser):
         request: ChatCompletionRequest | ResponsesRequest,
         enable_auto_tools: bool = False,
         model_output_token_ids: Sequence[int] = (),
+        prompt_token_ids: list[int] | None = None,
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
         self._initialize_history_tool_call_cnt(request)
         reasoning, content = self.extract_reasoning(model_output, request)

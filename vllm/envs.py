@@ -250,6 +250,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
     VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT: bool = False
+    VLLM_STEP5_TOOL_PARSER_MAX_HEADER_CHARS: int = 512
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
     VLLM_SYSTEM_START_DATE: str | None = None
     VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY: bool = False
@@ -1809,6 +1810,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "0"))
     ),
+    # Maximum Step5 XML header / alternate-format fallback buffer in characters.
+    # Defaults to 512; must be positive. Long parameter bodies are not counted.
+    "VLLM_STEP5_TOOL_PARSER_MAX_HEADER_CHARS": lambda: int(
+        os.getenv("VLLM_STEP5_TOOL_PARSER_MAX_HEADER_CHARS", "512")
+    ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
         int(os.getenv("VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", "0"))
@@ -2212,6 +2218,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         "VLLM_STEP5_JIT_CACHE_DIR",
+        "VLLM_STEP5_TOOL_PARSER_MAX_HEADER_CHARS",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
         # Location-only derived paths: where a cache/config directory lives

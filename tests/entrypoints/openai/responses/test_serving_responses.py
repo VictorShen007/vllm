@@ -54,6 +54,8 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import Segment
 from vllm.sampling_params import SamplingParams
 
+pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
 
 class MockConversationContext(ConversationContext):
     """Mock conversation context for testing"""
@@ -761,6 +763,8 @@ def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
     mock_parser_instance.reasoning_parser = MagicMock()  # truthy
     mock_parser_instance.tool_parser = None
     mock_parser_instance.parse_delta = mock_parse_delta
+    mock_parser_instance.get_streaming_deltas.side_effect = lambda delta: [delta]
+    mock_parser_instance.can_reuse_streamed_output.return_value = False
     mock_parser_instance.is_reasoning_end = MagicMock(return_value=False)
     serving.parser = MagicMock(return_value=mock_parser_instance)
     return mock_parser_instance

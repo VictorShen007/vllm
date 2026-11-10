@@ -91,6 +91,15 @@ class ToolParser:
         else:
             self.tools = []
 
+    @classmethod
+    def preprocess_messages(cls, messages: list[Any]) -> list[Any]:
+        """Prepare historical tool calls before chat templating.
+
+        The default preserves messages. Parsers may override this to normalize
+        historical arguments for their model's chat template.
+        """
+        return messages
+
     def get_remaining_unstreamed_args(self) -> str:
         """Return tool call arguments parsed but not yet streamed."""
         if not self.prev_tool_call_arr:

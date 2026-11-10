@@ -116,6 +116,28 @@ class ParserManager:
             HarmonyParser.tool_parser_cls = tool_parser_cls
             return HarmonyParser
 
+        if reasoning_parser_name == "step5" or tool_parser_name == "step5":
+            from vllm.parser.step5 import Step5MixedParser, Step5Parser
+
+            r_cls = reasoning_parser_cls
+            t_cls = tool_parser_cls
+
+            if (r_cls is not None and reasoning_parser_name != "step5") or (
+                t_cls is not None and tool_parser_name != "step5"
+            ):
+
+                class _Step5MixedParser(Step5MixedParser):
+                    reasoning_parser_cls = r_cls
+                    tool_parser_cls = t_cls
+
+                return _Step5MixedParser
+
+            class _Step5Parser(Step5Parser):
+                reasoning_parser_cls = r_cls
+                tool_parser_cls = t_cls
+
+            return _Step5Parser
+
         if reasoning_parser_name == "kimi_k3" or tool_parser_name == "kimi_k3":
             from vllm.parser.kimi_k3 import KimiK3Parser
 

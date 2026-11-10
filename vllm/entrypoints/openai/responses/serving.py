@@ -14,6 +14,7 @@ from fastapi import Request
 from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputItem,
+    ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseStatus,
@@ -792,6 +793,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         created_time: int | None = None,
+        output_items: list[ResponseOutputItem] | None = None,
     ) -> ErrorResponse | ResponsesResponse:
         if created_time is None:
             created_time = int(time.time())
@@ -874,6 +876,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                 final_output,
                 tokenizer,
                 parser=context.response_parser,
+                prompt_token_ids=final_res.prompt_token_ids,
+                streamed_items=output_items,
             )
 
             if request.enable_response_messages:
@@ -1048,6 +1052,8 @@ class OpenAIServingResponses(GenerateBaseServing):
         final_output: CompletionOutput,
         tokenizer: TokenizerLike,
         parser: Parser | None = None,
+        prompt_token_ids: list[int] | None = None,
+        streamed_items: list[ResponseOutputItem] | None = None,
     ) -> list[ResponseOutputItem]:
         # Log complete response if output logging is enabled
         if self.enable_log_outputs and self.request_logger:
@@ -1059,6 +1065,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 is_streaming=False,
                 delta=False,
             )
+
+        if streamed_items is not None:
+            return streamed_items
 
         # Compute logprobs if requested
         logprobs = None
@@ -1077,6 +1086,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 request,
                 enable_auto_tools=self.enable_auto_tools,
                 model_output_token_ids=final_output.token_ids,
+                prompt_token_ids=prompt_token_ids,
             )
             if not request.include_reasoning:
                 reasoning = None
@@ -1395,7 +1405,13 @@ class OpenAIServingResponses(GenerateBaseServing):
             if not delta_message:
                 continue
 
-            for dm in split_delta(delta_message):
+            deltas = (
+                ctx.response_parser.get_streaming_deltas(delta_message)
+                if ctx.response_parser is not None
+                else [delta_message]
+            )
+            atomic_deltas = (dm for delta in deltas for dm in split_delta(delta))
+            for dm in atomic_deltas:
                 target_state, tool_call = processor.resolve_target_state(dm)
                 if target_state == _StateType.NONE:
                     continue
@@ -1516,6 +1532,15 @@ class OpenAIServingResponses(GenerateBaseServing):
                 )
             )
 
+            # Only parsers that flush all buffered output can skip full parsing.
+            streamed_items: list[ResponseOutputItem] | None = None
+            if (
+                isinstance(context, SimpleContext)
+                and context.response_parser is not None
+                and context.response_parser.can_reuse_streamed_output(request)
+            ):
+                streamed_items = []
+
             try:
                 async for event_data in processor(
                     request,
@@ -1528,6 +1553,10 @@ class OpenAIServingResponses(GenerateBaseServing):
                     created_time,
                     _increment_sequence_number_and_return,
                 ):
+                    if streamed_items is not None and isinstance(
+                        event_data, ResponseOutputItemDoneEvent
+                    ):
+                        streamed_items.append(event_data.item)
                     yield event_data
             except GenerationError as e:
                 error_json = self._convert_generation_error_to_streaming_response(e)
@@ -1551,6 +1580,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 tokenizer,
                 request_metadata,
                 created_time=created_time,
+                output_items=streamed_items,
             )
             yield _increment_sequence_number_and_return(
                 ResponseCompletedEvent(

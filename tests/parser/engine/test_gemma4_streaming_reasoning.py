@@ -1607,3 +1607,19 @@ class TestCommaInStringValueRegression:
         assert result.tools_called is True
         args = json.loads(result.tool_calls[0].function.arguments)
         assert args["destination"] == "456 Oakwood Avenue, Rivermist, 83214"
+
+
+@pytest.mark.parametrize("delegating", [False, True], ids=["engine", "delegating"])
+def test_prompt_argument_preserves_nonstreaming_gemma4_policy(request_obj, delegating):
+    """Passing prompt context must not opt Gemma4 into a new classification policy."""
+    tokenizer = _make_tokenizer([(7100, "Answer")])
+    if delegating:
+        from vllm.parser import ParserManager
+
+        parser_cls = ParserManager.get_parser(reasoning_parser_name="gemma4")
+        parser = parser_cls(tokenizer)
+    else:
+        parser = Gemma4Parser(tokenizer)
+    for prompt_ids in ([CHANNEL_START_ID, 3000, 3001], [NEW_TURN_ID], None):
+        result = parser.parse("Answer", request_obj, prompt_token_ids=prompt_ids)
+        assert result[:2] == (None, "Answer")

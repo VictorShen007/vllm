@@ -406,6 +406,28 @@ class TestStreaming:
 
 
 class TestPromptSeededState:
+    @pytest.mark.parametrize("delegating", [False, True], ids=["engine", "delegating"])
+    def test_prompt_argument_preserves_nonstreaming_policy(
+        self, mock_tokenizer, mock_request, delegating
+    ):
+        """The optional prompt argument must not change Inkling's full parsing."""
+        parser_cls = (
+            ParserManager.get_parser(reasoning_parser_name="inkling")
+            if delegating
+            else InklingParser
+        )
+        parser = parser_cls(mock_tokenizer)
+        text = f"{TEXT_START}hello world{END_MESSAGE}"
+        expected = parser.parse(text, mock_request)
+        for prompt_ids in (
+            [_TML_VOCAB[THINK_START]],
+            [_TML_VOCAB[TEXT_START]],
+            [_TML_VOCAB[MSG_MODEL]],
+            None,
+        ):
+            result = parser.parse(text, mock_request, prompt_token_ids=prompt_ids)
+            assert result == expected
+
     def test_prompt_ending_in_thinking_starts_reasoning(self, parser, mock_request):
         parser.adjust_initial_state_from_prompt([200001, _TML_VOCAB[THINK_START]])
         assert parser._engine.state == ParserState.REASONING

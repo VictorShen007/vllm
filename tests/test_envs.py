@@ -29,12 +29,24 @@ def test_getattr_without_cache(monkeypatch: pytest.MonkeyPatch):
     assert not hasattr(envs.__getattr__, "cache_info")
 
 
-def test_nixl_side_channel_host_is_not_compile_factor(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("name", "first", "second"),
+    [
+        ("VLLM_NIXL_SIDE_CHANNEL_HOST", "10.0.0.15", "10.0.0.16"),
+        ("VLLM_STEP5_TOOL_PARSER_MAX_HEADER_CHARS", "512", "1024"),
+    ],
+)
+def test_runtime_environment_controls_do_not_change_compile_factors(
+    monkeypatch: pytest.MonkeyPatch, name: str, first: str, second: str
 ):
-    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_HOST", "10.0.0.15")
+    monkeypatch.setenv(name, first)
+    factors = envs.compile_factors()
+    monkeypatch.setenv(name, second)
 
-    assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
+    assert name not in factors
+    assert envs.compile_factors() == factors
 
 
 def test_step5_environment_controls_are_registered():

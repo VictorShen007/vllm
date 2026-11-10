@@ -412,6 +412,10 @@ class OnlineRenderer:
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
+        tool_parser = parser.tool_parser_cls if parser is not None else None
+        if tool_parser is not None:
+            messages = tool_parser.preprocess_messages(messages)
+
         reuse_ids = _reused_prompt_token_ids(request)
         if reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
