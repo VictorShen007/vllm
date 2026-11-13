@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Auto-generated build metadata
+vllm/_version.py
+
+# Rust build artifacts (cargo target)
+rust/target/
+
+# Compiled rust extension / binary (built from rust/), not source
+vllm/_rust_tool_parser.abi3.so
+vllm/vllm-rs
+
+# NOTE: vllm/third_party/deep_gemm/_C.cpython-*.so is intentionally tracked
+# (third-party prebuilt binary) — left untracked-exempt.

@@ -258,6 +258,37 @@ AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
 
+_EMPTY_PP_PAYLOAD_WARNINGS = 0
+
+
+def _warn_empty_pp_payload(
+    req_id: str, num_computed_tokens: int, req_state: "CachedRequestState"
+) -> None:
+    """STEP5(10-30, exp_dev 移植 2026-11-12): report an empty PP sampled-token payload.
+
+    ``scheduled_cached_reqs.new_token_ids[i]`` is the scheduler's snapshot of
+    ``all_token_ids[num_computed_tokens:...]`` for a cached request.  When the
+    scheduler runs ahead of the request's sampled-token stream (a decode step
+    is still in flight) that slice is empty.  Bounded logging so a persistent
+    mismatch cannot flood the service log.
+    """
+    global _EMPTY_PP_PAYLOAD_WARNINGS
+    _EMPTY_PP_PAYLOAD_WARNINGS += 1
+    n = _EMPTY_PP_PAYLOAD_WARNINGS
+    if n > 30 and n % 1000 != 0:
+        return
+    logger.warning(
+        "STEP5 empty PP token payload #%d: req=%s num_computed=%d "
+        "state.num_tokens=%d prompt=%d output=%d; treated as async-PP "
+        "broadcast (no cached-token append).",
+        n,
+        req_id,
+        num_computed_tokens,
+        req_state.num_tokens,
+        req_state.num_prompt_tokens,
+        len(req_state.output_token_ids),
+    )
+
 
 def _can_wrap_drafter_model_with_breakable_cudagraph(
     speculative_config: Any | None,
@@ -1485,18 +1516,27 @@ class GPUModelRunner(
                     # sampled token ids back because there's no direct communication
                     # between the first-stage worker and the last-stage worker.
                     new_token_ids = req_data.new_token_ids[i]
-                    # Add the sampled token(s) from the previous step (if any).
-                    # This doesn't include "unverified" tokens like spec tokens.
-                    num_new_tokens = (
-                        num_computed_tokens + len(new_token_ids) - req_state.num_tokens
-                    )
-                    if num_new_tokens == 1:
-                        # Avoid slicing list in most common case.
-                        req_state.output_token_ids.append(new_token_ids[-1])
-                    elif num_new_tokens > 0:
-                        req_state.output_token_ids.extend(
-                            new_token_ids[-num_new_tokens:]
+                    if not new_token_ids:
+                        # STEP5(10-30, exp_dev 移植 2026-11-12): The cached-request
+                        # payload is a snapshot of the scheduler's token stream; it
+                        # is empty for this request when the scheduler ran ahead of
+                        # the sampled tokens (a decode is still in flight). Treat it
+                        # exactly like the async-PP branch above -- the sampled
+                        # token is propagated out-of-band -- instead of indexing [-1].
+                        _warn_empty_pp_payload(req_id, num_computed_tokens, req_state)
+                    else:
+                        # Add the sampled token(s) from the previous step (if any).
+                        # This doesn't include "unverified" tokens like spec tokens.
+                        num_new_tokens = (
+                            num_computed_tokens + len(new_token_ids) - req_state.num_tokens
                         )
+                        if num_new_tokens == 1:
+                            # Avoid slicing list in most common case.
+                            req_state.output_token_ids.append(new_token_ids[-1])
+                        elif num_new_tokens > 0:
+                            req_state.output_token_ids.extend(
+                                new_token_ids[-num_new_tokens:]
+                            )
             elif num_output_tokens < len(req_state.output_token_ids):
                 # Some output tokens were discarded due to a sync-KV-load
                 # failure, or output_token_ids was inflated by the optimistic
