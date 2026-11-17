@@ -75,22 +75,34 @@ def apply_step5_rms_norm(
     out: torch.Tensor | None = None,
     zero_centered: bool = False,
 ) -> torch.Tensor:
-    use_legacy_op = (
-        envs.VLLM_STEP_CC_LEVEL < 1
-        and current_platform.is_cuda()
-        and x.is_cuda
-        and weight.is_cuda
-        and _has_step5_legacy_rms_norm_op()
-    )
-    if use_legacy_op:
-        result, _ = torch.ops.Optimus.RMSNorm_forward(
-            x,
-            weight,
-            variance_epsilon,
-            zero_centered=zero_centered,
-        )
+    if x.device.type == "npu":
+        # Fused CANN RMSNorm.  Passing the scale in fp32 makes the result
+        # bit-identical to _step5_rms_norm_fallback for the Step5 shapes
+        # (bf16/fp16 x, fp32 weight, zero-centered or not) while replacing
+        # the eager cast/pow/mean/add/rsqrt/mul chain.
+        import torch_npu
+
+        scale = weight.float()
+        if zero_centered:
+            scale = scale + 1.0
+        result, _ = torch_npu.npu_rms_norm(x, scale, variance_epsilon)
     else:
-        result = _step5_rms_norm_fallback(x, weight, variance_epsilon, zero_centered)
+        use_legacy_op = (
+            envs.VLLM_STEP_CC_LEVEL < 1
+            and current_platform.is_cuda()
+            and x.is_cuda
+            and weight.is_cuda
+            and _has_step5_legacy_rms_norm_op()
+        )
+        if use_legacy_op:
+            result, _ = torch.ops.Optimus.RMSNorm_forward(
+                x,
+                weight,
+                variance_epsilon,
+                zero_centered=zero_centered,
+            )
+        else:
+            result = _step5_rms_norm_fallback(x, weight, variance_epsilon, zero_centered)
     if out is None:
         return result
     if out.shape != result.shape or out.dtype != result.dtype:
