@@ -141,6 +141,28 @@ def get_pp_indices(
     are attempting to reduce maximum memory consumption across partitions.
     """
     partition_list_str = envs.VLLM_PP_LAYER_PARTITION
+    # STEP5(910B2C, S8 ported 2026-11-19): VLLM_* env vars are filtered before
+    # the EngineCore and worker processes are spawned, so
+    # VLLM_PP_LAYER_PARTITION set in the serve shell never reaches
+    # get_pp_indices() in the workers.  A tiny file is process-agnostic, which
+    # lets us A/B PP layer partitions without touching the launch environment.
+    # Missing/empty file = upstream even split (exact old behaviour).
+    if partition_list_str is None:
+        _partition_file = os.environ.get(
+            "STEP5_PP_PARTITION_FILE", "/data/lyq_pypto/.pp_partition"
+        )
+        try:
+            with open(_partition_file, encoding="utf-8") as _f:
+                _file_partition = _f.read().strip()
+        except (FileNotFoundError, OSError):
+            _file_partition = ""
+        if _file_partition:
+            partition_list_str = _file_partition
+            logger.info(
+                "STEP5 PP layer partition from %s: %s",
+                _partition_file,
+                partition_list_str,
+            )
     if partition_list_str is not None:
         try:
             partitions = [int(layer) for layer in partition_list_str.split(",")]
