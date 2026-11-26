@@ -254,7 +254,13 @@ def build_decode_summary_layout_step3p5(
     qsl = query_start_loc[: num_reqs + 1].to(device=device, dtype=torch.int32).contiguous()
     sl = seq_lens[:num_reqs].to(device=device, dtype=torch.int32).contiguous()
 
-    BLOCK_R = 256
+    # 11-26: the kernel is a latency chain (SEARCH_STEPS dependent gathers of
+    # ``query_start_loc``, one lane each), so its cost scales with the lane
+    # count, not with the row count. Decode runs output_rows == 64 (16 tokens
+    # padded to 64) while the tile was fixed at 256 lanes -> one program with
+    # 256 lanes measured 127us per step per stage. Use a 64-row tile whenever
+    # the row count fits; keep 256 for prefill (fewer programs).
+    BLOCK_R = 64 if int(output_rows) <= 64 else 256
     grid = (triton.cdiv(output_rows, BLOCK_R),)
     _decode_summary_layout_kernel[grid](
         slot_mapping_source,
