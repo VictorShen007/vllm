@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining a GPU input batch
 
+import os
 from dataclasses import dataclass
 from typing import cast
 
@@ -399,13 +400,26 @@ class InputBatch:
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         if request.prompt_token_ids is not None:
-            self.token_ids_cpu[req_index, :num_prompt_tokens] = request.prompt_token_ids
-            if request.prompt_is_token_ids is not None:
-                self.is_token_ids[req_index, :num_prompt_tokens] = (
-                    request.prompt_is_token_ids
-                )
-            else:
-                self.is_token_ids[req_index, :num_prompt_tokens] = True
+            # STEP5 (2026-12-16): with PP rotation the persistent batch is
+            # re-populated every step (each step schedules a disjoint phase
+            # subset).  Copying the full prompt list into the numpy row costs
+            # ~0.5 ms per request (~10 ms/step at 16 req/step) and is never
+            # read again once the request is past prefill: decode only reads
+            # token_ids_cpu at positions >= num_prompt_tokens.  Skip the copy
+            # for already-prefilled requests.  Default on; env=0 restores the
+            # full prompt copy.
+            _skip_prompt = (
+                os.environ.get("VLLM_STEP5_SKIP_PROMPT_COPY", "1") != "0"
+                and int(getattr(request, "num_computed_tokens", 0)) >= num_prompt_tokens
+            )
+            if not _skip_prompt:
+                self.token_ids_cpu[req_index, :num_prompt_tokens] = request.prompt_token_ids
+                if request.prompt_is_token_ids is not None:
+                    self.is_token_ids[req_index, :num_prompt_tokens] = (
+                        request.prompt_is_token_ids
+                    )
+                else:
+                    self.is_token_ids[req_index, :num_prompt_tokens] = True
         else:
             self.is_token_ids[req_index, :num_prompt_tokens] = False
         if request.prompt_embeds is not None:
