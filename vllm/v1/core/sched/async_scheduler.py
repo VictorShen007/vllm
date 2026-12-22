@@ -17,6 +17,11 @@ class AsyncScheduler(Scheduler):
         self.pp_size = self.parallel_config.pipeline_parallel_size
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        prefill_before = {
+            req_id
+            for req_id in scheduler_output.num_scheduled_tokens
+            if self.requests[req_id].is_prefill_chunk
+        }
         super()._update_after_schedule(scheduler_output)
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
@@ -25,6 +30,13 @@ class AsyncScheduler(Scheduler):
         ] * scheduler_output.num_spec_tokens_to_schedule
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
+            if req_id in prefill_before and not request.is_prefill_chunk:
+                # The final chunk of a chunked prefill produces its first
+                # sampled token in this same step. It is delivered through
+                # normal output processing, not via an async placeholder;
+                # adding one here makes the worker append a bogus -1 slot.
+                request._skip_prefill_placeholder_decrement = True
+                continue
             if request.is_prefill_chunk:
                 continue
 
@@ -58,7 +70,9 @@ class AsyncScheduler(Scheduler):
 
         # Placeholders were zeroed at preemption; a stale delivery must not
         # decrement them (it would underflow).
-        if not is_stale:
+        if getattr(request, "_skip_prefill_placeholder_decrement", False):
+            request._skip_prefill_placeholder_decrement = False
+        elif not is_stale:
             request.num_output_placeholders -= len(new_token_ids)
             assert request.num_output_placeholders >= 0
 
